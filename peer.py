@@ -261,6 +261,11 @@ def receive_messages(
         except (ValueError, UnicodeDecodeError):
             continue
 
+        except ConnectionResetError:
+            # Windows only: a packet we sent to a port with no peer on it
+            # (for example a JOIN to 5005) comes back as this error. Ignore it.
+            continue
+
         except OSError:
             if not stop_event.is_set():
                 print("\nReceive error.")
@@ -401,7 +406,7 @@ def main():
         sock.bind((HOST, my_port))
         sock.settimeout(0.2)
 
-        file_sharing.setup(my_port, int(SESSION_ID[:8], 16))
+        file_sharing.setup(my_port, int(SESSION_ID[:8], 16), active_peers)
 
         receiver_thread = threading.Thread(
             target=receive_messages,

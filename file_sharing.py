@@ -30,15 +30,20 @@ files = {}            # file name -> information about the file
 next_seq = {}         # peer port -> last seq number used on stream 1
 waiting_ack = {}      # (peer port, seq) -> packet waiting for its ACK
 already_seen = set()  # (peer port, session, seq) of packets already handled
+last_heard = {}       # peer port -> time we last got a file packet from it
+bad_chunks = set()    # (file, chunk, peer port): that peer could not give us that chunk
+STUCK_TIMEOUT = 8     # seconds without any packet from a holder before we give up on it
+active_peers = {}     # same dictionary as in peer.py (peers that are alive)
 
 
-def setup(port, session):
+def setup(port, session, peers):
     """Called once by peer.py when the peer starts."""
 
-    global my_port, session_number
+    global my_port, session_number, active_peers
 
     my_port = port
     session_number = session
+    active_peers = peers      # peer.py keeps this up to date (join, leave, crash)
 
     os.makedirs(storage_folder(), exist_ok=True)
 
@@ -113,6 +118,9 @@ def resend_missing(sock):
 def handle_packet(sock, sender_port, packet):
     """peer.py gives every stream-1 packet to this function."""
 
+    # Any file packet from this peer shows that it is still alive
+    last_heard[sender_port] = time.monotonic()
+
     # An ACK: the other peer got our packet, stop waiting for it
     if packet["type"] == protocol.ACK:
         with lock:
@@ -150,7 +158,12 @@ def handle_packet(sock, sender_port, packet):
         receive_piece(data)
 
     if packet["type"] == protocol.CHUNK_DATA:
-        receive_piece(data, protocol.CHUNK_DATA)
+        receive_piece(data, protocol.CHUNK_DATA, sender_port)
+
+    if packet["type"] == protocol.CHUNK_ERROR:
+        # The peer does not have the chunk we asked for
+        with lock:
+            bad_chunks.add((data["file"], data["chunk"], sender_port))
 
     if packet["type"] == protocol.CHUNK_REQUEST:
         # send it from a new thread, so this peer can keep receiving
@@ -293,7 +306,7 @@ def send_chunk(sock, port, name, index, chunk, msg_type=protocol.STORE_CHUNK):
     wait_for_acks(port)
 
 
-def receive_piece(data, msg_type=protocol.STORE_CHUNK):
+def receive_piece(data, msg_type=protocol.STORE_CHUNK, sender_port=None):
     """Collect the pieces of a chunk. When it is complete, check it and save it."""
 
     name = data["file"]
@@ -320,6 +333,9 @@ def receive_piece(data, msg_type=protocol.STORE_CHUNK):
 
     # Check the fingerprint before saving
     if info is None or calculate_hash(chunk) != info["chunks"][index]:
+        if msg_type == protocol.CHUNK_DATA:
+            with lock:
+                bad_chunks.add((name, index, sender_port))   # ask the other holder
         print(f"\nChunk {index} of {name} is damaged, not saved.")
         print("You: ", end="", flush=True)
         return
@@ -353,44 +369,128 @@ def receive_piece(data, msg_type=protocol.STORE_CHUNK):
 downloaded = {}     # (file name, chunk number) -> chunk received from another peer
 
 
-def serve_chunk(sock, port, name, index):
-    """Another peer asked me for a chunk: send it."""
+serving = {}        # peer port -> lock, so I send that peer one chunk at a time
 
+
+def serve_chunk(sock, port, name, index):
+    """Another peer asked me for a chunk: send it, or say I do not have it."""
+
+    with lock:
+        if port not in serving:
+            serving[port] = threading.Lock()
+        port_lock = serving[port]
+
+    with port_lock:
+        send_one_chunk(sock, port, name, index)
+
+
+def send_one_chunk(sock, port, name, index):
     chunk_path = os.path.join(storage_folder(), f"{name}.chunk{index}")
 
     if os.path.isfile(chunk_path):
         with open(chunk_path, "rb") as f:
             chunk = f.read()
         send_chunk(sock, port, name, index, chunk, protocol.CHUNK_DATA)
+    else:
+        send_reliable(sock, port, protocol.CHUNK_ERROR, {"file": name, "chunk": index})
 
+
+# ---------------- step 8: fault tolerance during a download ----------------
 
 def download_file(sock, name):
-    """/get <file>: collect all chunks and rebuild the file."""
+    """/get <file>: collect all chunks and rebuild the file.
 
-    if name not in files:
+    If a holder crashes, leaves, says CHUNK_ERROR or sends a damaged chunk,
+    the same chunk is asked again from the other holder of that chunk.
+    """
+
+    with lock:
+        info = files.get(name)
+
+    if info is None:
         print("Unknown file:", name)
         return
 
-    info = files[name]
     total = len(info["chunks"])
-    asked = {}                      # peer -> how many chunks I asked it for
+    asked = {}          # peer -> how many chunks I asked it for
+    current = {}        # chunk number -> (peer I asked, time I asked)
+    switches = 0
     start_time = time.monotonic()
 
+    def ask(i, port):
+        with lock:
+            bad_chunks.discard((name, i, port))
+        current[i] = (port, time.monotonic())
+        asked[port] = asked.get(port, 0) + 1
+        send_reliable(sock, port, protocol.CHUNK_REQUEST, {"file": name, "chunk": i})
+
     # 1. Ask for every chunk I do not have, from one of its holders (chosen at random)
+    needed = []
     for i in range(total):
         my_copy = os.path.join(storage_folder(), f"{name}.chunk{i}")
 
         if not os.path.isfile(my_copy):
-            options = []
-            for port in info["holders"][i]:
-                if port != my_port:
-                    options.append(port)
+            needed.append(i)
+            options = [p for p in info["holders"][i] if p != my_port]
+            ask(i, random.choice(options))
 
-            port = random.choice(options)
-            asked[port] = asked.get(port, 0) + 1
-            send_reliable(sock, port, protocol.CHUNK_REQUEST, {"file": name, "chunk": i})
+    # 2. Wait for the chunks. Switch to the other holder when one fails.
+    while True:
+        waiting = [i for i in needed if (name, i) not in downloaded]
 
-    # 2. Put the file together: my own chunks + the chunks that arrive
+        if not waiting:
+            break
+
+        if time.monotonic() - start_time > 120:
+            print(f"\nDownload failed: chunks {waiting} did not arrive.")
+            print("You: ", end="", flush=True)
+            return
+
+        now = time.monotonic()
+
+        for i in waiting:
+            port, asked_at = current[i]
+
+            with lock:
+                said_no = (name, i, port) in bad_chunks
+            gone = port not in active_peers          # peer left or crashed
+            heard = last_heard.get(port, 0)
+            stuck = now - max(asked_at, heard) > STUCK_TIMEOUT
+
+            if not said_no and not gone and not stuck:
+                continue
+
+            # Other holders of this chunk that are still alive
+            others = []
+            for p in info["holders"][i]:
+                if p != my_port and p != port and p in active_peers:
+                    others.append(p)
+
+            if others:
+                new_port = random.choice(others)
+            elif stuck and not gone:
+                new_port = port          # no other copy alive: ask the same peer again
+            else:
+                continue                 # no holder can give this chunk now, keep waiting
+
+            if said_no:
+                reason = "could not give"
+            elif gone:
+                reason = "is down, could not finish"
+            else:
+                reason = "is not sending"
+            if new_port == port:
+                print(f"\nPeer {port} {reason} chunk {i}, asking it again.")
+            else:
+                print(f"\nPeer {port} {reason} chunk {i}, asking peer {new_port} instead.")
+            print("You: ", end="", flush=True)
+
+            switches += 1
+            ask(i, new_port)
+
+        time.sleep(0.1)
+
+    # 3. Put the file together: my own chunks + the chunks that arrived
     file_data = b""
 
     for i in range(total):
@@ -400,19 +500,12 @@ def download_file(sock, name):
             with open(my_copy, "rb") as f:
                 file_data = file_data + f.read()
         else:
-            # wait (at most 30 seconds) for this chunk to arrive
-            while (name, i) not in downloaded and time.monotonic() - start_time < 30:
-                time.sleep(0.05)
-
-            if (name, i) not in downloaded:
-                print(f"\nDownload failed: chunk {i} did not arrive.")
-                return
-
             file_data = file_data + downloaded.pop((name, i))
 
-    # 3. Check the fingerprint of the whole file, then save it
+    # 4. Check the fingerprint of the whole file, then save it
     if calculate_hash(file_data) != info["sha256"]:
         print("\nDownload failed: the file is damaged.")
+        print("You: ", end="", flush=True)
         return
 
     os.makedirs(f"downloads_{my_port}", exist_ok=True)
@@ -421,5 +514,5 @@ def download_file(sock, name):
 
     seconds = time.monotonic() - start_time
     print(f"\nDownloaded {name} in {seconds:.1f} s, SHA-256 OK.")
-    print(f"Chunks asked from peers: {asked}")
+    print(f"Chunks asked from peers: {asked}, holder switches: {switches}")
     print("You: ", end="", flush=True)
