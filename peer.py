@@ -146,6 +146,9 @@ def receive_messages(
                     print(f"\nPeer {sender_port} is now active.")
                     print("You: ", end="", flush=True)
 
+                    # Give the new peer the list of shared files
+                    file_sharing.welcome_new_peer(sock, sender_port)
+
                 if message == "JOIN":
                     send_packet(sock, sender_port, "WELCOME")
 
