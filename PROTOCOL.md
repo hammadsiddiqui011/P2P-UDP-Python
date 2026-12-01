@@ -1,193 +1,333 @@
 # P2P-UDP Protocol Specification (version 1)
 
-This document defines the application-layer protocol used by every peer.
-Any implementation that follows it exactly can interoperate with ours.
+This document defines the application-layer protocol used by every peer
+(`protocol.py`, `peer.py`, `file_sharing.py`). A peer written by another
+member of the group that follows this document exactly can interoperate
+with ours.
 
 ## 1. Transport and addressing
 
 - Transport: UDP over IPv4.
-- A peer is identified by its address string `"ip:port"` (e.g. `"192.168.1.5:5001"`).
-- The list of members is always kept **sorted by this string**, so every peer
-  computes the same order (used for chunk placement).
-- All multi-byte integers are **big-endian (network byte order)**.
-- Maximum datagram size: 2048 bytes. File data is sent in pieces of
-  1024 bytes so a packet never exceeds a normal Ethernet MTU (1500 bytes).
+- Host: all peers run on `127.0.0.1` (one machine, one process per peer).
+- Port range: `5001` to `5010`. A peer is identified by its **port number**
+  (an integer, e.g. `5003`).
+- A receiver drops every datagram that does not come from `127.0.0.1`, that
+  comes from its own port, or that comes from a port outside 5001-5010.
+- Receive buffer: 65535 bytes.
+- All multi-byte header integers are **big-endian (network byte order)**.
+- Payloads are **JSON encoded in UTF-8**. Binary file data is carried inside
+  JSON as a Base64 string (section 7).
 
 ## 2. Packet format
 
-Every packet = 10-byte header + payload.
+Every packet = **14-byte header** + payload.
 
-    0        1        2        3        4                 8        10
-    +--------+--------+--------+--------+-----------------+--------+---------...
-    |version |  type  | flags  | stream |   seq (32 bit)  | length | payload
-    +--------+--------+--------+--------+-----------------+--------+---------...
+     0        1        2        3        4                 8                 12       14
+     +--------+--------+--------+--------+-----------------+-----------------+--------+---------...
+     |version |  type  | flags  | stream | session (32 bit)|   seq (32 bit)  | length | payload
+     +--------+--------+--------+--------+-----------------+-----------------+--------+---------...
 
 | Field   | Size | Description |
 |---------|------|-------------|
-| version | 1 B  | Protocol version. Always `1`. Packets with another version are dropped. |
-| type    | 1 B  | Message type (table in section 3). |
-| flags   | 1 B  | Bit 0 = `RELIABLE` (receiver must ACK). Other bits are 0. |
-| stream  | 1 B  | Logical stream: `0` = control/chat, `1` = file data. |
-| seq     | 4 B  | Sequence number of this packet in its stream (starts at 1). `0` for unreliable packets. In an ACK it is the seq being acknowledged. |
-| length  | 2 B  | Payload length in bytes. Must equal datagram size - 10, otherwise the packet is dropped. |
-| payload | var  | JSON (UTF-8) for control messages, binary for chunk data (section 4). |
+| version | 1 B  | Protocol version. Always `1`. A packet with any other version is dropped. |
+| type    | 1 B  | Message type (section 3). |
+| flags   | 1 B  | `1` = `RELIABLE` (the receiver must send an ACK). `0` = unreliable. No other values are used. |
+| stream  | 1 B  | Logical stream: `0` = membership and chat, `1` = file sharing. |
+| session | 4 B  | Random number chosen when the peer starts: the first 8 hex digits of a random UUID4, read as an unsigned 32-bit integer. A restarted peer has a new session. |
+| seq     | 4 B  | Sequence number (section 4). `0` for unreliable packets that carry no sequence number. In an ACK it is the seq being acknowledged. |
+| length  | 2 B  | Payload length in bytes. If it is not equal to (datagram size - 14) the packet is dropped. |
+| payload | var  | JSON object in UTF-8, or empty (length 0). |
 
-Python `struct` format: `"!BBBBIH"`.
+Python `struct` format: `"!BBBBIIH"`.
+
+A packet is also dropped if its payload is not valid UTF-8 JSON.
 
 ## 3. Message types
 
-| Code | Name          | Stream | Reliable | Payload |
-|------|---------------|--------|----------|---------|
-| 0x01 | JOIN          | 0 | yes | `{}` |
-| 0x02 | WELCOME       | 0 | yes | `{"you": addr, "peers": [addr,...], "files": {name: FileInfo}}` |
-| 0x03 | HELLO         | 0 | yes | `{}` |
-| 0x04 | LEAVE         | 0 | yes | `{}` |
-| 0x05 | HEARTBEAT     | 0 | no  | empty |
-| 0x06 | ACK           | same as acked packet | no | empty (seq = acked seq) |
-| 0x10 | CHAT          | 0 | yes | `{"text": str}` |
-| 0x20 | FILE_ANNOUNCE | 0 | yes | `{"name": str, "info": FileInfo}` |
-| 0x21 | HAVE_CHUNK    | 0 | yes | `{"file": str, "chunk": int}` |
-| 0x22 | CHUNK_REQUEST | 0 | yes | `{"file": str, "chunk": int}` |
-| 0x23 | CHUNK_DATA    | 1 | yes | binary, section 4 |
-| 0x24 | CHUNK_ERROR   | 0 | yes | `{"file": str, "chunk": int}` (sender does not have that chunk) |
-| 0x25 | STORE_CHUNK   | 1 | yes | binary, section 4 (receiver must store the chunk) |
+| Code | Name          | Stream | Flags | seq field | Payload |
+|------|---------------|--------|-------|-----------|---------|
+| 0x01 | JOIN          | 0 | 0 | 0 | empty |
+| 0x02 | WELCOME       | 0 | 0 | 0 | empty |
+| 0x03 | HELLO         | - | - | - | reserved, not sent in version 1 |
+| 0x04 | LEAVE         | 0 | 0 | 0 | empty |
+| 0x05 | HEARTBEAT     | 0 | 0 | 0 | empty |
+| 0x06 | ACK           | same as the acked packet | 0 | acked seq | stream 0: JSON (section 5.2); stream 1: empty |
+| 0x10 | CHAT          | 0 | 1 | chat seq | JSON (section 5.1) |
+| 0x20 | FILE_ANNOUNCE | 1 | 1 | file seq | `FileInfo` (section 6.1) |
+| 0x21 | HAVE_CHUNK    | 1 | 1 | file seq | `{"file": str, "chunk": int}` |
+| 0x22 | CHUNK_REQUEST | 1 | 1 | file seq | `{"file": str, "chunk": int}` |
+| 0x23 | CHUNK_DATA    | 1 | 1 | file seq | `Piece` (section 7) - answer to CHUNK_REQUEST |
+| 0x24 | CHUNK_ERROR   | 1 | 1 | file seq | `{"file": str, "chunk": int}` - "I do not have this chunk" |
+| 0x25 | STORE_CHUNK   | 1 | 1 | file seq | `Piece` (section 7) - the receiver must store the chunk |
 
-`FileInfo` (JSON object):
+A receiver sends every stream-1 packet to the file-sharing part and every
+stream-0 packet to the membership/chat part.
+
+## 4. Reliability (TCP-like, without congestion control)
+
+Both streams use positive acknowledgement with retransmission. The two streams
+have **separate sequence numbers and separate ACK tables**, so a big file
+transfer never mixes with chat messages.
+
+### 4.1 Sender (both streams)
+
+- Sequence numbers are counted **per destination peer**: the first reliable
+  packet to a peer has seq `1`, the next `2`, and so on. Stream 0 counts
+  only CHAT messages; stream 1 counts all file messages together.
+- Every reliable packet is kept in a waiting table until its ACK arrives.
+- Every **0.2 s** the sender checks the table. A packet whose ACK has not
+  arrived within **1 s** of its last sending is sent again.
+- A packet is sent at most **5 times** (first send + 4 retransmissions). After
+  that it is removed from the table:
+  - stream 0: the user sees `Delivery not confirmed: Peer P, seq=N`;
+  - stream 1: it is dropped silently (the download logic in section 6.4
+    recovers by asking another holder).
+- Stream 0: when a peer is declared dead (section 5.3) or sends LEAVE, all
+  CHAT messages waiting for an ACK from it are removed.
+
+### 4.2 Receiver
+
+- Sends an ACK for **every** reliable packet, including duplicates (the first
+  ACK may have been lost). Each ACK names exactly one seq.
+- Stream 0 (CHAT): delivery **in order and without duplicates** per sender
+  (section 5.1).
+- Stream 1 (file messages): **without duplicates**. The receiver remembers
+  every `(sender port, header session, seq)` it has handled and ignores a
+  packet it has seen before. File messages are handled in arrival order;
+  ordering is not needed because every piece carries its own position
+  (section 7).
+
+### 4.3 Flow control on stream 1
+
+There is no sliding window. Instead:
+
+- The sender sends all pieces of **one chunk** (at most 64 packets) to a peer,
+  then waits until every packet to that peer is acknowledged (at most 10 s)
+  before it sends the next chunk.
+- A holder serves **one chunk at a time per requesting peer**. Requests from
+  different peers are served in parallel.
+
+## 5. Membership and chat (stream 0)
+
+### 5.1 CHAT payload and ordering
 
     {
-      "size": 2500000,
-      "sha256": "<hex of whole file>",
-      "chunk_size": 65536,
-      "chunks": ["<hex sha256 of chunk 0>", "<chunk 1>", "..."],
-      "holders": [["ip:port", "ip:port"], ["ip:port", "ip:port"], "..."]
+      "version": 1,
+      "type": "CHAT",
+      "session": "<32 hex characters: the sender's full session id>",
+      "seq": 7,
+      "message": "hello everyone"
     }
 
-`holders[i]` is the list of peers that store chunk `i`.
+- The `seq` in the JSON is equal to the `seq` in the header.
+- A message is sent separately to every active peer (each with that peer's
+  own next seq).
+- The receiver accepts a CHAT only if `version` is 1, `session` is a non-empty
+  string, `seq` is an integer >= 1 and `message` is a string.
+- Ordering state is kept per `(sender port, session string)`, starting with
+  `expected = 1`:
+  - `seq < expected`: duplicate, ACKed and dropped;
+  - `seq >= expected`: stored in a buffer;
+  - then every buffered message with `seq == expected` is shown and
+    `expected` grows by 1, until there is a gap.
+- A restarted peer has a new session string, so its numbering starts at 1 again.
 
-## 4. Chunk data payload (CHUNK_DATA and STORE_CHUNK)
+### 5.2 ACK payload on stream 0
 
-A chunk (64 KiB, the last one may be smaller) is sent as a series of pieces
-of at most 1024 bytes. Each piece is one packet:
+    {
+      "version": 1,
+      "type": "ACK",
+      "session": "<session id of the peer sending the ACK>",
+      "ack_session": "<session id taken from the CHAT being acked>",
+      "seq": 7
+    }
 
-    +----------+-----------+-------------+------------+-------------+--------...
-    | name_len | file name | chunk index |   offset   | chunk length| data
-    |   1 B    | name_len B|    4 B      |    4 B     |     4 B     | <=1024 B
-    +----------+-----------+-------------+------------+-------------+--------...
+The CHAT sender ignores an ACK whose `ack_session` is not its own session id
+(it belongs to an earlier run of this peer).
 
-- `offset` = position of this piece inside the chunk.
-- The receiver has the whole chunk when it has received `chunk length` bytes.
-- It then checks the chunk's SHA-256 against `FileInfo.chunks[i]`.
-  If it does not match, the chunk is discarded and requested again.
+### 5.3 Timers and peer states
 
-## 5. Reliability (TCP-like, without congestion control)
+| Event | Action |
+|-------|--------|
+| Every **2 s** | send HEARTBEAT to every active peer, and JOIN to every port 5001-5010 except its own (rediscovery) |
+| JOIN, WELCOME, HEARTBEAT, CHAT or stream-0 ACK received from P | P is active, its "last seen" time = now |
+| No such packet from P for more than **6 s** | P is declared crashed and removed (`Peer P inactive (timeout)`) |
+| LEAVE received from P | P is removed at once (`Peer P left the group`) |
 
-Applies to every packet with the `RELIABLE` flag.
+Stream-1 packets do not change "last seen". A peer that comes back answers the
+next JOIN and becomes active again.
 
-- **Separate sequence space** per (sender, receiver, stream). Streams 0 and 1
-  are independent, so a big file transfer never delays chat messages.
-- **Sender**
-  - Gives each packet the next seq (1, 2, 3, ...).
-  - Keeps up to **32 unacknowledged packets** per (receiver, stream) (sliding
-    window). If the window is full, sending waits.
-  - Retransmits a packet if no ACK arrives within **0.3 s**.
-  - After **10** retransmissions of the same packet, the receiver is declared dead.
-- **Receiver**
-  - Sends an ACK for every reliable packet it gets, including duplicates
-    (selective ACK: the ACK names exactly one seq).
-  - `seq` lower than the next expected seq: duplicate, ACKed and dropped.
-  - `seq` equal to next expected: delivered, then any buffered packets that
-    now follow in order are delivered too.
-  - `seq` higher than expected: buffered until the gap is filled.
-- Result: per sender and stream, messages arrive **in order, without
-  duplicates, and without loss**.
+### 5.4 Join sequence (no server, no bootstrap peer)
 
-## 6. Membership
+    New peer N                          Every running peer M
+        | ---- JOIN (to ports 5001-5010) ---> |
+        |                                     | adds N to its active list
+        | <--- WELCOME ---------------------- |
+        | <--- FILE_ANNOUNCE (late) --------- |  one per known file, section 6.5
+    adds M to its active list
+        | <==== HEARTBEAT every 2 s ========> |
 
-- **Timers**: every peer sends HEARTBEAT to every member every **1 s**.
-  Any packet from a peer counts as proof it is alive. A peer silent for
-  **5 s** is declared crashed.
-- When a peer is declared dead or leaves, all state about it (sequence
-  numbers, buffers) is deleted and it is removed from every `holders` list.
+Every peer sends JOIN when it starts and again every 2 s, so peers that start
+at different times still find each other.
 
-### Join sequence (bootstrap peer B is any running peer)
+### 5.5 Leave sequence
 
-    New peer N                Bootstrap B              Other member M
-        | ---- JOIN ------------> |                         |
-        | <--- WELCOME ---------- |  (peer list + file table)
-        | ---- HELLO --------------------------------------> |   (to every member)
-        |                         |                          | adds N to its list
+    Leaving peer L ---- LEAVE ----> every active peer   (each removes L)
 
-After WELCOME, N no longer needs B; B can leave.
-The first peer of a group starts with no bootstrap and is alone in the group.
+LEAVE is sent once, without ACK, when the user types `/quit` (or the program
+ends normally). If it is lost, the 6 s timeout removes L.
 
-### Leave sequence
+### 5.6 Crash
 
-    Leaving peer L ---- LEAVE ----> every member (members remove L)
+No message. Other peers detect it with the 6 s timeout.
 
-### Crash
+### 5.7 Group chat sequence
 
-No message. Members detect it with the 5 s heartbeat timeout (or a
-retransmission failure).
+    Sender S ---- CHAT {seq=n} ----> peer P
+    Sender S <--- ACK  {seq=n} ----- peer P
+    (no ACK after 1 s: S sends CHAT {seq=n} again, up to 5 sends in total)
 
-## 7. Group chat
+## 6. File sharing (stream 1)
 
-    Sender S ---- CHAT {"text"} ----> every member (reliable, stream 0)
+### 6.1 FileInfo (payload of FILE_ANNOUNCE)
 
-Each member displays messages from S in the order of S's seq numbers.
+    {
+      "name": "video.mp4",
+      "size": 2500000,
+      "sha256": "<hex SHA-256 of the whole file>",
+      "chunk_size": 65536,
+      "chunks": ["<hex SHA-256 of chunk 0>", "<chunk 1>", "..."],
+      "holders": [[5001, 5002], [5002, 5003], "..."],
+      "late": true
+    }
 
-## 8. File sharing
+- Chunk `i` is bytes `i*65536` to `(i+1)*65536 - 1` of the file; the last
+  chunk may be smaller.
+- `holders[i]` is the list of ports that store chunk `i`.
+- `late` is present (and `true`) only when the file is sent to a newly
+  joined peer (section 6.5).
+- A peer that already knows a file with the same `name` ignores the announce.
 
-### Placement rule
+### 6.2 Placement rule
 
-`members` = sorted list of all peers (including the sharer) at share time, `n` = its length.
-Chunk `i` is stored on `members[i mod n]` and `members[(i+1) mod n]`.
-With n >= 3, no peer stores every chunk, and every chunk has 2 replicas.
+`members` = sorted list of all active ports **plus the sharer's own port** at
+the moment of sharing, `n` = its length.
 
-### Share sequence
+    holders[i] = [ members[i mod n], members[(i+1) mod n] ]
 
-    Sharer S: split file, compute hashes, compute holders
-    S ---- FILE_ANNOUNCE ----> every member
-    S ---- STORE_CHUNK pieces (stream 1) ----> each holder of each chunk
-    Holder H, once the chunk is complete and its hash is correct:
-    H ---- HAVE_CHUNK ----> every member   (members add H to holders[i])
+Every chunk is stored on 2 different peers. With `n >= 3` no peer stores
+every chunk (each peer stores about `2/n` of the file).
 
-S keeps only the chunks the rule assigns to S. The original file is just the
-input and is not part of the shared storage.
+### 6.3 Share sequence (`/share <file>`)
 
-### Download sequence (multi-source)
+    Sharer S: split file into 64 KB chunks, compute SHA-256 of each chunk
+              and of the file, compute holders with the placement rule
+    S writes its own chunks (those with S in holders[i]) to its storage
+    S ---- FILE_ANNOUNCE ----> every active peer
+    S waits for all ACKs (at most 10 s)
+    for each chunk i, for each holder H != S:
+        S ---- STORE_CHUNK pieces ----> H
+        S waits until H has acknowledged every piece (at most 10 s)
+    H, when all pieces of chunk i have arrived:
+        checks SHA-256 against FileInfo.chunks[i]
+        correct: saves the chunk;  wrong: drops it
 
-    Downloader D: for each chunk choose a holder, spreading chunks over
-                  different holders, and fetch from several holders in parallel
-    D ---- CHUNK_REQUEST {file, chunk} ----> holder H
-    H ---- CHUNK_DATA pieces (stream 1) ----> D
-    D checks chunk hash; when all chunks are done, checks whole-file hash
+### 6.4 Download sequence (`/get <file>`, multi-source with fault tolerance)
 
-- If H replies CHUNK_ERROR, sends a bad chunk, or dies (timeout), D requests
-  the same chunk from another holder in `holders[i]`.
+    Downloader D: needed = chunks that D does not store itself
+    for each needed chunk i:
+        H = random alive holder of chunk i (not D)
+        D ---- CHUNK_REQUEST {file, chunk: i} ----> H
+    H has the chunk:     H ---- CHUNK_DATA pieces ----> D
+    H lacks the chunk:   H ---- CHUNK_ERROR {file, chunk: i} ----> D
+    D checks each chunk's SHA-256 when all its pieces have arrived
 
-### New peer taking its share
+Because the holder of each chunk is chosen at random, the chunks come from
+several peers **in parallel**.
 
-After WELCOME, new peer N at position `k` in the sorted member list (size `n`)
-fetches every chunk `i` with `i mod n == k` (same as a download),
-stores it, and sends HAVE_CHUNK to every member.
+Every **0.1 s** D checks each chunk that has not arrived. The holder asked for
+chunk `i` has **failed** if any of these is true:
 
-### Re-replication after a peer leaves or crashes
+1. it sent CHUNK_ERROR for chunk `i`, or the chunk it sent had a wrong SHA-256;
+2. it is no longer active (it sent LEAVE or reached the 6 s timeout);
+3. no stream-1 packet came from it for **8 s** after the request.
 
-For every chunk that now has only one holder, that holder picks the first
-member after itself (in sorted order) that does not have the chunk and sends it
-STORE_CHUNK. The new holder then sends HAVE_CHUNK as usual.
+Then D sends a new CHUNK_REQUEST for chunk `i` to a random other alive holder
+in `holders[i]` (`Peer X is down, could not finish chunk i, asking peer Y
+instead`). If there is no other alive holder and the old holder is only slow
+(case 3), D asks the same holder again. Otherwise D keeps waiting.
+
+When every chunk has arrived, D joins its own chunks and the received chunks
+in order and checks the SHA-256 of the whole file. If it matches, the file is
+saved; if not, or if chunks are still missing after **120 s**, the download fails.
+
+### 6.5 New peer: file list and taking its share
+
+    Running peer M, when it sees new peer N for the first time:
+        M ---- FILE_ANNOUNCE {..., "late": true} ----> N   (one per known file)
+    N, for each new file (first announce only):
+        waits 3 s (to learn every member)
+        members = sorted(active ports + N), n = len(members), k = index of N
+        mine = every chunk i with  i mod n == k  that N does not store
+        fetches "mine" exactly like a download (section 6.4)
+        saves each chunk and adds N to holders[i]
+        N ---- HAVE_CHUNK {file, chunk: i} ----> every active peer
+    Peer receiving HAVE_CHUNK: adds the sender to holders[chunk]
+
+The existing holders keep their copies, so a chunk taken by N now has 3 replicas.
+
+### 6.6 Peer leaving or crashing
+
+Holder lists are not changed when a peer leaves or crashes; a downloader
+simply does not ask holders that are not active. Version 1 does not
+re-replicate chunks: with 2 replicas per chunk, the loss of any one peer
+never loses data.
+
+## 7. Piece payload (CHUNK_DATA and STORE_CHUNK)
+
+A chunk is sent as pieces of at most **1024 bytes** of file data. Each piece
+is one packet with this JSON payload:
+
+    {
+      "file": "video.mp4",
+      "chunk": 12,
+      "piece": 0,
+      "total_pieces": 64,
+      "data": "<Base64 of up to 1024 bytes>"
+    }
+
+- `piece` = 0, 1, ..., `total_pieces - 1`; piece `p` holds bytes
+  `p*1024` to `(p+1)*1024 - 1` of the chunk.
+- The receiver collects pieces per `(file, chunk, message type)`. When it has
+  `total_pieces` different pieces it joins them in order of `piece` and
+  checks the chunk's SHA-256 against `FileInfo.chunks[chunk]`.
+- A full piece packet is about 1460 bytes (14 B header + about 1450 B JSON
+  with a short file name), so it fits in one 1500-byte Ethernet frame.
+
+## 8. Local storage (not part of the wire format)
+
+| What | Where |
+|------|-------|
+| Chunks a peer stores | `storage_<port>/<file name>.chunk<i>` |
+| Files a peer downloaded | `downloads_<port>/<file name>` |
 
 ## 9. Constants summary
 
-| Constant            | Value |
-|---------------------|-------|
-| Protocol version    | 1 |
-| Header size         | 10 bytes |
-| Chunk size          | 65536 bytes |
-| Piece size          | 1024 bytes |
-| Window size         | 32 packets per (peer, stream) |
-| Retransmit timeout  | 0.3 s |
-| Max retransmissions | 10 |
-| Heartbeat interval  | 1 s |
-| Dead-peer timeout   | 5 s |
-| Replication factor  | 2 |
+| Constant | Value |
+|----------|-------|
+| Protocol version | 1 |
+| Header size | 14 bytes (`!BBBBIIH`) |
+| Host / ports | 127.0.0.1 / 5001-5010 |
+| Chunk size | 65536 bytes |
+| Piece size | 1024 bytes of file data |
+| ACK timeout | 1 s |
+| Maximum sends of one packet | 5 |
+| Retransmission check period | 0.2 s |
+| Heartbeat and rediscovery interval | 2 s |
+| Crash timeout | 6 s |
+| Silent-holder timeout during download | 8 s |
+| Wait for ACKs before next chunk | at most 10 s |
+| Download timeout | 120 s |
+| New-peer wait before taking its share | 3 s |
+| Replication factor | 2 (3 for chunks taken by a new peer) |
+| Hash | SHA-256, per chunk and per file |
