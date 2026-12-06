@@ -1,15 +1,13 @@
-
+import argparse
+import random
 import socket
 import threading
-import sys
 import time
-import json
 import uuid
 
 import protocol
 import file_sharing
 
-HOST = "127.0.0.1"
 FIRST_PORT = 5001
 LAST_PORT = 5010
 
@@ -17,155 +15,164 @@ VERSION = 1
 HEARTBEAT_INTERVAL = 2
 FAILURE_TIMEOUT = 6
 ACK_TIMEOUT = 1
-MAX_ATTEMPTS = 5
+MAX_ATTEMPTS = 10
 
 SESSION_ID = uuid.uuid4().hex
+SESSION_NUMBER = int(SESSION_ID[:8], 16)   # the session field of our header
 
-# TEMPORARY TEST: Peer 5002 drops its first CHAT ACK
-
-
-
-# Message names used in this file -> type numbers in our protocol header
-TYPE_CODES = {
-    "JOIN": protocol.JOIN,
-    "WELCOME": protocol.WELCOME,
-    "HEARTBEAT": protocol.HEARTBEAT,
-    "LEAVE": protocol.LEAVE,
-    "ACK": protocol.ACK,
-    "CHAT": protocol.CHAT
-}
-
-TYPE_NAMES = {}
-for name, code in TYPE_CODES.items():
-    TYPE_NAMES[code] = name
+my_id = ""            # "ip:port" of this peer, e.g. "192.168.1.5:5001"
+join_ids = []         # peers given with --join (bootstrap peers, optional)
+broadcast_ips = []    # addresses JOIN is broadcast to
+loss_rate = 0.0       # --loss: drop this part of received packets (for tests)
+peer_sessions = {}    # header session number -> peer id
 
 
-def send_packet(sock, port, packet):
-    """Send a text or JSON packet using UDP, with our protocol header in front."""
+def find_my_ip():
+    """IP address of the network card that leads to the LAN.
 
-    # The header needs the session as a number, so use part of the session text
-    session_number = int(SESSION_ID[:8], 16)
+    connect() on a UDP socket sends nothing, it only picks the interface.
+    """
 
-    if isinstance(packet, dict):
-        msg_type = TYPE_CODES[packet["type"]]
-        seq = packet.get("seq", 0)
-        data = packet
-        reliable = packet["type"] == "CHAT"
-    else:
-        msg_type = TYPE_CODES[packet]
-        seq = 0
-        data = None
-        reliable = False
+    test_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
-    header_and_data = protocol.make_packet(
-        msg_type, session_number, seq, data, reliable
-    )
-
-    sock.sendto(header_and_data, (HOST, port))
+    try:
+        test_socket.connect(("8.8.8.8", 80))
+        return test_socket.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        test_socket.close()
 
 
-def decode_packet(data):
-    """Remove our header. Gives back the same text or dictionary as before."""
-
-    packet = protocol.read_packet(data)
-
-    if packet is None:
-        return None
-
-    # CHAT and ACK carry a dictionary
-    if packet["data"]:
-        return packet["data"]
-
-    # JOIN, WELCOME and HEARTBEAT carry no data, so give back their name
-    return TYPE_NAMES.get(packet["type"])
+def send_to(sock, peer_id, packet_bytes):
+    sock.sendto(packet_bytes, protocol.to_address(peer_id))
 
 
-def discover_peers(sock, my_port):
-    """Send JOIN to possible local peers."""
+def make_packet(msg_type, data=None, seq=0, reliable=False):
+    """Stream 0 packet with our session number in the header."""
 
-    for port in range(FIRST_PORT, LAST_PORT + 1):
-        if port != my_port:
-            send_packet(sock, port, "JOIN")
+    return protocol.make_packet(msg_type, SESSION_NUMBER, seq, data, reliable)
+
+
+def discover_peers(sock):
+    """Broadcast JOIN to every peer port on the LAN, and to the --join peers."""
+
+    join = make_packet(protocol.JOIN)
+
+    for ip in broadcast_ips:
+        for port in range(FIRST_PORT, LAST_PORT + 1):
+            try:
+                sock.sendto(join, (ip, port))
+            except OSError:
+                pass
+
+    for peer_id in join_ids:
+        try:
+            send_to(sock, peer_id, join)
+        except OSError:
+            pass
 
 
 def receive_messages(
-    sock, my_port, active_peers,
+    sock, active_peers,
     pending, receive_state, lock, stop_event
 ):
     """Receive peer messages and acknowledgments."""
-
 
     while not stop_event.is_set():
 
         try:
             data, address = sock.recvfrom(65535)
-            sender_ip, sender_port = address
 
-            if sender_ip != HOST or sender_port == my_port:
+            if not FIRST_PORT <= address[1] <= LAST_PORT:
                 continue
 
-            if not FIRST_PORT <= sender_port <= LAST_PORT:
+            # --loss: pretend the network lost this packet
+            if loss_rate and random.random() < loss_rate:
                 continue
+
+            packet = protocol.read_packet(data)
+
+            if packet is None:
+                continue
+
+            # Our own broadcast JOIN comes back to us: ignore it
+            if packet["session"] == SESSION_NUMBER:
+                continue
+
+            sender = protocol.make_id(address)
 
             # File-sharing packets (stream 1) go to file_sharing.py
-            file_packet = protocol.read_packet(data)
-
-            if file_packet is not None and file_packet["stream"] == 1:
-                file_sharing.handle_packet(sock, sender_port, file_packet)
+            if packet["stream"] == 1:
+                file_sharing.handle_packet(sock, sender, packet)
                 continue
 
-            message = decode_packet(data)
-
-            if message is None:
-                continue
+            msg_type = packet["type"]
+            message = packet["data"]
 
             # A peer is leaving the group on purpose
-            if message == "LEAVE":
+            if msg_type == protocol.LEAVE:
 
                 with lock:
-                    if sender_port in active_peers:
-                        del active_peers[sender_port]
+                    if sender in active_peers:
+                        del active_peers[sender]
 
                     # Stop waiting for ACKs from the peer that left
                     for key in list(pending.keys()):
-                        if key[0] == sender_port:
+                        if key[0] == sender:
                             del pending[key]
 
-                print(f"\nPeer {sender_port} left the group.")
+                print(f"\nPeer {sender} left the group.")
                 print("You: ", end="", flush=True)
                 continue
 
             # Handle discovery and heartbeat
-            if message in ("JOIN", "WELCOME", "HEARTBEAT"):
+            if msg_type in (protocol.JOIN, protocol.WELCOME, protocol.HEARTBEAT):
 
                 with lock:
-                    is_new = sender_port not in active_peers
-                    active_peers[sender_port] = time.monotonic()
+                    # A laptop with several network cards (VirtualBox, VPN...)
+                    # can send the same broadcast from two IPs: keep one id per peer
+                    first_id = peer_sessions.get(packet["session"])
+                    if first_id and first_id != sender and first_id in active_peers:
+                        continue
+                    peer_sessions[packet["session"]] = sender
+
+                    is_new = sender not in active_peers
+                    active_peers[sender] = time.monotonic()
+                    others = [p for p in active_peers if p != sender]
 
                 if is_new:
-                    print(f"\nPeer {sender_port} is now active.")
+                    print(f"\nPeer {sender} is now active.")
                     print("You: ", end="", flush=True)
 
                     # Give the new peer the list of shared files
-                    file_sharing.welcome_new_peer(sock, sender_port)
+                    file_sharing.welcome_new_peer(sock, sender)
 
-                if message == "JOIN":
-                    send_packet(sock, sender_port, "WELCOME")
+                if msg_type == protocol.JOIN:
+                    # Tell the new peer who else is in the group
+                    send_to(sock, sender,
+                            make_packet(protocol.WELCOME, {"peers": others}))
+
+                if msg_type == protocol.WELCOME:
+                    # Say JOIN to every member we do not know yet
+                    # (so the bootstrap peer is not needed after this)
+                    for peer_id in message.get("peers", []):
+                        with lock:
+                            known = peer_id in active_peers
+                        if not known and peer_id != my_id:
+                            send_to(sock, peer_id, make_packet(protocol.JOIN))
 
                 continue
 
             # CHAT and ACK messages are dictionaries
-            packet = message
-
-            if not isinstance(packet, dict):
+            if not isinstance(message, dict):
                 continue
 
-            if packet.get("version") != VERSION:
+            if message.get("version") != VERSION:
                 continue
 
-            packet_type = packet.get("type")
-            session = packet.get("session")
-            seq = packet.get("seq")
+            session = message.get("session")
+            seq = message.get("seq")
 
             if not isinstance(session, str) or not session:
                 continue
@@ -174,31 +181,31 @@ def receive_messages(
                 continue
 
             # Handle ACK packets
-            if packet_type == "ACK":
+            if msg_type == protocol.ACK:
 
-                if packet.get("ack_session") != SESSION_ID:
+                if message.get("ack_session") != SESSION_ID:
                     continue
 
                 with lock:
-                    active_peers[sender_port] = time.monotonic()
+                    active_peers[sender] = time.monotonic()
 
-                    key = (sender_port, seq)
+                    key = (sender, seq)
 
                     if key in pending:
                         del pending[key]
 
                         print(
                             f"\nACK received from Peer "
-                            f"{sender_port} for seq={seq}"
+                            f"{sender} for seq={seq}"
                         )
                         print("You: ", end="", flush=True)
 
                 continue
 
-            if packet_type != "CHAT":
+            if msg_type != protocol.CHAT:
                 continue
 
-            chat_text = packet.get("message")
+            chat_text = message.get("message")
 
             if not isinstance(chat_text, str):
                 continue
@@ -212,17 +219,16 @@ def receive_messages(
                 "seq": seq
             }
 
-            # TEST: Deliberately drop one ACK on Peer B
-            send_packet(sock, sender_port, ack)
+            send_to(sock, sender, make_packet(protocol.ACK, ack, seq))
 
             # Maintain ordering per sender session
-            key = (sender_port, session)
+            key = (sender, session)
             delivered = []
 
             with lock:
 
-                is_new = sender_port not in active_peers
-                active_peers[sender_port] = time.monotonic()
+                is_new = sender not in active_peers
+                active_peers[sender] = time.monotonic()
 
                 if key not in receive_state:
                     receive_state[key] = {
@@ -246,12 +252,12 @@ def receive_messages(
                     state["expected"] += 1
 
             if is_new:
-                print(f"\nPeer {sender_port} is now active.")
+                print(f"\nPeer {sender} is now active.")
 
             for number, text in delivered:
 
                 print(
-                    f"\n[Peer {sender_port}, "
+                    f"\n[Peer {sender}, "
                     f"seq={number}]: {text}"
                 )
 
@@ -261,7 +267,7 @@ def receive_messages(
         except socket.timeout:
             continue
 
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, AttributeError, KeyError):
             continue
 
         except ConnectionResetError:
@@ -276,7 +282,7 @@ def receive_messages(
 
 
 def maintain_peers(
-    sock, my_port, active_peers,
+    sock, active_peers,
     pending, lock, stop_event
 ):
     """Send heartbeats and retry unacknowledged packets."""
@@ -297,19 +303,19 @@ def maintain_peers(
         with lock:
 
             # Detect inactive peers
-            for port, last_seen in list(active_peers.items()):
+            for peer_id, last_seen in list(active_peers.items()):
 
                 if now - last_seen > FAILURE_TIMEOUT:
 
-                    del active_peers[port]
-                    failed_peers.append(port)
+                    del active_peers[peer_id]
+                    failed_peers.append(peer_id)
 
             # Check messages waiting for ACK
             for key, record in list(pending.items()):
 
-                port, seq = key
+                peer_id, seq = key
 
-                if port in failed_peers:
+                if peer_id in failed_peers:
                     del pending[key]
                     failed_messages.append(key)
                     continue
@@ -326,35 +332,35 @@ def maintain_peers(
                 record["last_sent"] = now
 
                 resend.append((
-                    port,
+                    peer_id,
                     seq,
                     record["packet"],
                     record["attempts"]
                 ))
 
-            active_ports = list(active_peers.keys())
+            active_ids = list(active_peers.keys())
 
         # Report disconnected peers
-        for port in failed_peers:
-            print(f"\nPeer {port} inactive (timeout).")
+        for peer_id in failed_peers:
+            print(f"\nPeer {peer_id} inactive (timeout).")
             print("You: ", end="", flush=True)
 
         # Report unconfirmed deliveries
-        for port, seq in failed_messages:
+        for peer_id, seq in failed_messages:
             print(
                 f"\nDelivery not confirmed: "
-                f"Peer {port}, seq={seq}"
+                f"Peer {peer_id}, seq={seq}"
             )
             print("You: ", end="", flush=True)
 
         # Retransmit missing packets
-        for port, seq, packet, attempt in resend:
+        for peer_id, seq, packet, attempt in resend:
 
             try:
-                send_packet(sock, port, packet)
+                send_to(sock, peer_id, packet)
 
                 print(
-                    f"\nRetransmitting to Peer {port}: "
+                    f"\nRetransmitting to Peer {peer_id}: "
                     f"seq={seq}, attempt={attempt}"
                 )
                 print("You: ", end="", flush=True)
@@ -365,36 +371,65 @@ def maintain_peers(
         # Regular heartbeat and rediscovery
         if now - last_heartbeat >= HEARTBEAT_INTERVAL:
 
-            for port in active_ports:
+            heartbeat = make_packet(protocol.HEARTBEAT)
+
+            for peer_id in active_ids:
                 try:
-                    send_packet(sock, port, "HEARTBEAT")
+                    send_to(sock, peer_id, heartbeat)
                 except OSError:
                     pass
 
-            discover_peers(sock, my_port)
+            discover_peers(sock)
             last_heartbeat = now
+
+
+def read_arguments():
+    parser = argparse.ArgumentParser(description="P2P chat and file sharing over UDP")
+    parser.add_argument("port", type=int, help="my port, 5001 to 5010")
+    parser.add_argument("--ip", help="my LAN IP address (found automatically if not given)")
+    parser.add_argument("--join", action="append", default=[],
+                        help="ip:port of a running peer (only needed if broadcast is blocked)")
+    parser.add_argument("--loss", type=float, default=0.0,
+                        help="drop this part of received packets, e.g. 0.1 = 10%% (for tests)")
+    parser.add_argument("--no-broadcast", action="store_true",
+                        help="find peers only through --join (no LAN broadcast)")
+    parser.add_argument("--local", action="store_true",
+                        help="test on one computer only (127.0.0.1, no broadcast)")
+    return parser.parse_args()
 
 
 def main():
 
-    if len(sys.argv) != 2:
-        print("Usage: python3 peer.py <my_port>")
-        return
+    global my_id, join_ids, broadcast_ips, loss_rate
 
-    try:
-        my_port = int(sys.argv[1])
-    except ValueError:
-        print("Port must be an integer.")
-        return
+    args = read_arguments()
+    my_port = args.port
 
     if not FIRST_PORT <= my_port <= LAST_PORT:
         print("Port must be between 5001 and 5010.")
         return
 
+    if args.local:
+        my_ip = "127.0.0.1"
+        broadcast_ips = ["127.0.0.1"]
+    else:
+        my_ip = args.ip or find_my_ip()
+        # 255.255.255.255 = everyone on the LAN,
+        # x.y.z.255 = everyone on our /24 subnet (some Windows PCs need this one)
+        broadcast_ips = ["255.255.255.255", my_ip.rsplit(".", 1)[0] + ".255"]
+
+    if args.no_broadcast:
+        broadcast_ips = []
+
+    my_id = f"{my_ip}:{my_port}"
+    join_ids = args.join
+    loss_rate = args.loss
+
     sock = socket.socket(
         socket.AF_INET,
         socket.SOCK_DGRAM
     )
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 
     active_peers = {}
     send_seq = {}
@@ -406,15 +441,15 @@ def main():
     threads = []
 
     try:
-        sock.bind((HOST, my_port))
+        sock.bind(("127.0.0.1" if args.local else "0.0.0.0", my_port))
         sock.settimeout(0.2)
 
-        file_sharing.setup(my_port, int(SESSION_ID[:8], 16), active_peers)
+        file_sharing.setup(my_id, SESSION_NUMBER, active_peers, loss_rate)
 
         receiver_thread = threading.Thread(
             target=receive_messages,
             args=(
-                sock, my_port, active_peers,
+                sock, active_peers,
                 pending, receive_state,
                 lock, stop_event
             )
@@ -423,7 +458,7 @@ def main():
         maintenance_thread = threading.Thread(
             target=maintain_peers,
             args=(
-                sock, my_port, active_peers,
+                sock, active_peers,
                 pending, lock, stop_event
             )
         )
@@ -436,11 +471,13 @@ def main():
         receiver_thread.start()
         maintenance_thread.start()
 
-        print(f"Reliable UDP Peer started: {my_port}")
+        print(f"Reliable UDP Peer started: {my_id}")
+        if loss_rate:
+            print(f"Test mode: dropping {loss_rate * 100:.0f}% of received packets")
         print("Commands: /peers, /quit")
-        print("File commands: /share <file>, /files")
+        print("File commands: /share <file>, /files, /get <file>")
 
-        discover_peers(sock, my_port)
+        discover_peers(sock)
 
         while True:
 
@@ -485,31 +522,32 @@ def main():
                 peers_copy = list(active_peers.keys())
                 packets_to_send = []
 
-                for port in peers_copy:
+                for peer_id in peers_copy:
 
-                    seq = send_seq.get(port, 0) + 1
-                    send_seq[port] = seq
+                    seq = send_seq.get(peer_id, 0) + 1
+                    send_seq[peer_id] = seq
 
-                    packet = {
+                    chat = {
                         "version": VERSION,
                         "type": "CHAT",
                         "session": SESSION_ID,
                         "seq": seq,
                         "message": message
                     }
+                    packet = make_packet(protocol.CHAT, chat, seq, reliable=True)
 
-                    pending[(port, seq)] = {
+                    pending[(peer_id, seq)] = {
                         "packet": packet,
                         "last_sent": time.monotonic(),
                         "attempts": 1
                     }
 
                     packets_to_send.append(
-                        (port, packet)
+                        (peer_id, packet)
                     )
 
-            for port, packet in packets_to_send:
-                send_packet(sock, port, packet)
+            for peer_id, packet in packets_to_send:
+                send_to(sock, peer_id, packet)
 
             print(
                 f"Sent reliably to {len(peers_copy)} peer(s)."
@@ -524,9 +562,9 @@ def main():
         with lock:
             peers_copy = list(active_peers.keys())
 
-        for port in peers_copy:
+        for peer_id in peers_copy:
             try:
-                send_packet(sock, port, "LEAVE")
+                send_to(sock, peer_id, make_packet(protocol.LEAVE))
             except OSError:
                 pass
 

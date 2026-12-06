@@ -83,6 +83,19 @@ def read_packet(packet):
     }
 
 
+def make_id(address):
+    """(ip, port) from a received packet -> peer id text "ip:port"."""
+
+    return f"{address[0]}:{address[1]}"
+
+
+def to_address(peer_id):
+    """Peer id text "ip:port" -> (ip, port) for sock.sendto()."""
+
+    ip, port = peer_id.rsplit(":", 1)
+    return (ip, int(port))
+
+
 # Run "python3 protocol.py" to test this file
 if __name__ == "__main__":
 

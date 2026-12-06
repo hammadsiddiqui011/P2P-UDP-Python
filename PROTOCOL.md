@@ -7,12 +7,20 @@ with ours.
 
 ## 1. Transport and addressing
 
-- Transport: UDP over IPv4.
-- Host: all peers run on `127.0.0.1` (one machine, one process per peer).
-- Port range: `5001` to `5010`. A peer is identified by its **port number**
-  (an integer, e.g. `5003`).
-- A receiver drops every datagram that does not come from `127.0.0.1`, that
-  comes from its own port, or that comes from a port outside 5001-5010.
+- Transport: UDP over IPv4, on one LAN (one peer per laptop, or several
+  peers on one computer for testing).
+- Port range: `5001` to `5010`. Each peer binds its port on `0.0.0.0` (all
+  network cards) and enables `SO_BROADCAST`.
+- A peer is identified by its **peer id**, the text `"ip:port"` of its LAN
+  address, e.g. `"192.168.1.5:5001"`. A receiver takes the id of the sender
+  from the source address of the datagram. Peer ids are compared and sorted
+  as plain text, so every peer computes the same order.
+- A peer finds its own IP as the address of the network card that leads to
+  the default route (it can be given with `--ip`).
+- A receiver drops every datagram:
+  - from a port outside 5001-5010;
+  - whose header `session` is its own session (its own broadcast coming back);
+  - that fails the header checks of section 2.
 - Receive buffer: 65535 bytes.
 - All multi-byte header integers are **big-endian (network byte order)**.
 - Payloads are **JSON encoded in UTF-8**. Binary file data is carried inside
@@ -47,7 +55,7 @@ A packet is also dropped if its payload is not valid UTF-8 JSON.
 | Code | Name          | Stream | Flags | seq field | Payload |
 |------|---------------|--------|-------|-----------|---------|
 | 0x01 | JOIN          | 0 | 0 | 0 | empty |
-| 0x02 | WELCOME       | 0 | 0 | 0 | empty |
+| 0x02 | WELCOME       | 0 | 0 | 0 | `{"peers": [peer id, ...]}` - the other active members |
 | 0x03 | HELLO         | - | - | - | reserved, not sent in version 1 |
 | 0x04 | LEAVE         | 0 | 0 | 0 | empty |
 | 0x05 | HEARTBEAT     | 0 | 0 | 0 | empty |
@@ -76,8 +84,10 @@ transfer never mixes with chat messages.
   only CHAT messages; stream 1 counts all file messages together.
 - Every reliable packet is kept in a waiting table until its ACK arrives.
 - Every **0.2 s** the sender checks the table. A packet whose ACK has not
-  arrived within **1 s** of its last sending is sent again.
-- A packet is sent at most **5 times** (first send + 4 retransmissions). After
+  arrived in time since its last sending is sent again. The timeout is
+  **1 s** on stream 0 (chat) and **0.3 s** on stream 1 (files, where many
+  packets must move quickly; a LAN round trip is about 1 ms).
+- A packet is sent at most **10 times** (first send + 9 retransmissions). After
   that it is removed from the table:
   - stream 0: the user sees `Delivery not confirmed: Peer P, seq=N`;
   - stream 1: it is dropped silently (the download logic in section 6.4
@@ -92,7 +102,7 @@ transfer never mixes with chat messages.
 - Stream 0 (CHAT): delivery **in order and without duplicates** per sender
   (section 5.1).
 - Stream 1 (file messages): **without duplicates**. The receiver remembers
-  every `(sender port, header session, seq)` it has handled and ignores a
+  every `(sender id, header session, seq)` it has handled and ignores a
   packet it has seen before. File messages are handled in arrival order;
   ordering is not needed because every piece carries its own position
   (section 7).
@@ -124,7 +134,7 @@ There is no sliding window. Instead:
   own next seq).
 - The receiver accepts a CHAT only if `version` is 1, `session` is a non-empty
   string, `seq` is an integer >= 1 and `message` is a string.
-- Ordering state is kept per `(sender port, session string)`, starting with
+- Ordering state is kept per `(sender id, session string)`, starting with
   `expected = 1`:
   - `seq < expected`: duplicate, ACKed and dropped;
   - `seq >= expected`: stored in a buffer;
@@ -149,26 +159,38 @@ The CHAT sender ignores an ACK whose `ack_session` is not its own session id
 
 | Event | Action |
 |-------|--------|
-| Every **2 s** | send HEARTBEAT to every active peer, and JOIN to every port 5001-5010 except its own (rediscovery) |
+| Every **2 s** | send HEARTBEAT to every active peer, and send JOIN again for rediscovery (section 5.4) |
 | JOIN, WELCOME, HEARTBEAT, CHAT or stream-0 ACK received from P | P is active, its "last seen" time = now |
+| JOIN, WELCOME or HEARTBEAT with a session already known under another id that is still active | ignored (the same peer seen through a second network card) |
 | No such packet from P for more than **6 s** | P is declared crashed and removed (`Peer P inactive (timeout)`) |
 | LEAVE received from P | P is removed at once (`Peer P left the group`) |
 
 Stream-1 packets do not change "last seen". A peer that comes back answers the
 next JOIN and becomes active again.
 
-### 5.4 Join sequence (no server, no bootstrap peer)
+### 5.4 Join sequence (no server)
 
-    New peer N                          Every running peer M
-        | ---- JOIN (to ports 5001-5010) ---> |
+JOIN is sent when the peer starts and again every 2 s:
+
+- **LAN broadcast** (default): to ports 5001-5010 of `255.255.255.255` and of
+  the `/24` subnet broadcast address (`a.b.c.255` for IP `a.b.c.d`);
+- **bootstrap peers** (optional, `--join ip:port`, for networks that block
+  broadcast): to each given peer id.
+
+<!-- -->
+
+    New peer N                          Running peer M
+        | ---- JOIN (broadcast or to M) ----> |
         |                                     | adds N to its active list
-        | <--- WELCOME ---------------------- |
+        | <--- WELCOME {"peers": [...]} ----- |  the other members M knows
         | <--- FILE_ANNOUNCE (late) --------- |  one per known file, section 6.5
     adds M to its active list
+    N ---- JOIN ----> every peer in "peers" that N does not know yet
         | <==== HEARTBEAT every 2 s ========> |
 
-Every peer sends JOIN when it starts and again every 2 s, so peers that start
-at different times still find each other.
+After this N knows every member and exchanges heartbeats with each of them
+directly, so a bootstrap peer is **not needed after joining**: it can leave
+and the group keeps working.
 
 ### 5.5 Leave sequence
 
@@ -185,7 +207,7 @@ No message. Other peers detect it with the 6 s timeout.
 
     Sender S ---- CHAT {seq=n} ----> peer P
     Sender S <--- ACK  {seq=n} ----- peer P
-    (no ACK after 1 s: S sends CHAT {seq=n} again, up to 5 sends in total)
+    (no ACK after 1 s: S sends CHAT {seq=n} again, up to 10 sends in total)
 
 ## 6. File sharing (stream 1)
 
@@ -197,20 +219,22 @@ No message. Other peers detect it with the 6 s timeout.
       "sha256": "<hex SHA-256 of the whole file>",
       "chunk_size": 65536,
       "chunks": ["<hex SHA-256 of chunk 0>", "<chunk 1>", "..."],
-      "holders": [[5001, 5002], [5002, 5003], "..."],
+      "holders": [["192.168.1.5:5001", "192.168.1.7:5001"], ["192.168.1.7:5001", "192.168.1.9:5001"], "..."],
       "late": true
     }
 
 - Chunk `i` is bytes `i*65536` to `(i+1)*65536 - 1` of the file; the last
   chunk may be smaller.
-- `holders[i]` is the list of ports that store chunk `i`.
+- `holders[i]` is the list of peer ids that store chunk `i`.
+- The whole FileInfo travels in one datagram (at most 65507 bytes), which
+  limits a shared file to about 25 MB (about 400 chunks).
 - `late` is present (and `true`) only when the file is sent to a newly
   joined peer (section 6.5).
 - A peer that already knows a file with the same `name` ignores the announce.
 
 ### 6.2 Placement rule
 
-`members` = sorted list of all active ports **plus the sharer's own port** at
+`members` = sorted list of all active peer ids **plus the sharer's own id** at
 the moment of sharing, `n` = its length.
 
     holders[i] = [ members[i mod n], members[(i+1) mod n] ]
@@ -267,7 +291,7 @@ saved; if not, or if chunks are still missing after **120 s**, the download fail
         M ---- FILE_ANNOUNCE {..., "late": true} ----> N   (one per known file)
     N, for each new file (first announce only):
         waits 3 s (to learn every member)
-        members = sorted(active ports + N), n = len(members), k = index of N
+        members = sorted(active peer ids + N), n = len(members), k = index of N
         mine = every chunk i with  i mod n == k  that N does not store
         fetches "mine" exactly like a download (section 6.4)
         saves each chunk and adds N to holders[i]
@@ -310,6 +334,7 @@ is one packet with this JSON payload:
 |------|-------|
 | Chunks a peer stores | `storage_<port>/<file name>.chunk<i>` |
 | Files a peer downloaded | `downloads_<port>/<file name>` |
+| One line per finished download (for the report) | `results_<port>.csv`: time, file, size, seconds, Mbit/s, sources, holder switches, loss |
 
 ## 9. Constants summary
 
@@ -317,11 +342,12 @@ is one packet with this JSON payload:
 |----------|-------|
 | Protocol version | 1 |
 | Header size | 14 bytes (`!BBBBIIH`) |
-| Host / ports | 127.0.0.1 / 5001-5010 |
+| Peer id | `"ip:port"`, ports 5001-5010 |
+| Discovery | broadcast to 255.255.255.255 and a.b.c.255, and/or `--join` peers |
 | Chunk size | 65536 bytes |
 | Piece size | 1024 bytes of file data |
-| ACK timeout | 1 s |
-| Maximum sends of one packet | 5 |
+| ACK timeout | 1 s on stream 0, 0.3 s on stream 1 |
+| Maximum sends of one packet | 10 |
 | Retransmission check period | 0.2 s |
 | Heartbeat and rediscovery interval | 2 s |
 | Crash timeout | 6 s |
