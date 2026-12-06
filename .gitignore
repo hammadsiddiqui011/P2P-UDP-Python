@@ -1,15 +1,22 @@
-# Python cache
-__pycache__/
-*.pyc
+# Build output
+build/
+*.o
+*.obj
+*.exe
+*.a
+*.lib
+*.pdb
+*.ilk
 
 # Local backups
-peer_step*_backup.py
+peer_step*_backup.*
 
 # Generated data
 sample.bin
 recovered_sample.bin
 chunks/
 peer_storage/
-network_received/storage_*/
-*.bin
+network_received/
+storage_*/
 downloads_*/
+*.bin
