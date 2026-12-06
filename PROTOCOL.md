@@ -1,9 +1,11 @@
 # P2P-UDP Protocol Specification (version 1)
 
 This document defines the application-layer protocol used by every peer
-(`protocol.py`, `peer.py`, `file_sharing.py`). A peer written by another
+(C++ modules `src/protocol/Protocol`, `src/peer/PeerNode`,
+`src/peer/ChatService`, `src/peer/FileSharing`). A peer written by another
 member of the group that follows this document exactly can interoperate
-with ours.
+with ours. The wire format is the same as in the earlier Python version of
+the project, so old and new peers work together in one group.
 
 ## 1. Transport and addressing
 
@@ -46,7 +48,7 @@ Every packet = **14-byte header** + payload.
 | length  | 2 B  | Payload length in bytes. If it is not equal to (datagram size - 14) the packet is dropped. |
 | payload | var  | JSON object in UTF-8, or empty (length 0). |
 
-Python `struct` format: `"!BBBBIIH"`.
+Layout in `struct` notation: `"!BBBBIIH"` (see `PacketCodec::make` / `PacketCodec::read`).
 
 A packet is also dropped if its payload is not valid UTF-8 JSON.
 
@@ -231,6 +233,9 @@ No message. Other peers detect it with the 6 s timeout.
 - `late` is present (and `true`) only when the file is sent to a newly
   joined peer (section 6.5).
 - A peer that already knows a file with the same `name` ignores the announce.
+- `name` must be a plain file name: an announce whose name contains `/`,
+  `\`, `:` or `..` is ignored (`FileInfo::isSafeName`), so a peer can never
+  write outside its storage and download folders.
 
 ### 6.2 Placement rule
 

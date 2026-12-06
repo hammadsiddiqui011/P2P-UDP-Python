@@ -9,32 +9,44 @@ during the practice run; keep screenshots of the outputs for the report.
 1. **Same network.** Connect all 4 laptops to the same Wi-Fi, router or
    phone hotspot. Campus Wi-Fi often blocks traffic between laptops
    ("client isolation"); a phone hotspot is the safest choice.
-2. **Get the code.**
+2. **Get the code and build it** (see README, section Build).
 
    ```
-   git clone https://github.com/umar9nov-commits/P2P-UDP-Python.git
+   git clone https://github.com/hammadsiddiqui011/P2P-UDP-Python.git
    cd P2P-UDP-Python
+   make
    ```
-   (or `git pull` if already cloned)
+   (or `git pull` and `make` if already cloned). On Windows with Visual
+   Studio run `build.bat` from "x64 Native Tools Command Prompt for VS"
+   instead of `make`.
+
+   In the tables below, `p2p_peer` means `build\p2p_peer.exe` on Windows
+   and `./build/p2p_peer` on Linux/macOS.
 3. **Open the firewall** for UDP 5001-5010.
    - Windows (PowerShell as Administrator):
      ```
      New-NetFirewallRule -DisplayName "P2P-UDP" -Direction Inbound -Protocol UDP -LocalPort 5001-5010 -Action Allow
      ```
      Also set the Wi-Fi network to **Private** (Settings > Network > Wi-Fi > the network > Private).
-     If Windows asks "Allow Python to communicate", tick Private and allow.
+     If Windows asks "Allow p2p_peer.exe to communicate", tick Private and allow.
    - Linux: `sudo ufw allow 5001:5010/udp` (if ufw is on).
-   - macOS: allow Python when asked.
-4. **Use the real Python, not WSL.** WSL 2 has its own hidden network and
-   cannot see the other laptops. Run `python` from PowerShell / cmd (Windows),
-   or `python3` on Linux/macOS.
-5. **Make the test files** (at least 2 MB). On laptop A and laptop B:
+   - macOS: allow p2p_peer when asked.
+4. **Run it natively, not in WSL.** WSL 2 has its own hidden network and
+   cannot see the other laptops. On Windows build and run the `.exe` from
+   PowerShell / cmd.
+5. **Make the test files** (at least 2 MB). On laptop A:
 
+   Windows (PowerShell):
    ```
-   python -c "import os; open('fileA.bin','wb').write(os.urandom(3*1024*1024))"
+   $b = New-Object byte[] (3MB); (New-Object Random).NextBytes($b); [IO.File]::WriteAllBytes("$PWD\fileA.bin", $b)
    ```
    ```
-   python -c "import os; open('big.bin','wb').write(os.urandom(20*1024*1024))"
+   $b = New-Object byte[] (20MB); (New-Object Random).NextBytes($b); [IO.File]::WriteAllBytes("$PWD\big.bin", $b)
+   ```
+   Linux/macOS:
+   ```
+   head -c 3145728 /dev/urandom > fileA.bin
+   head -c 20971520 /dev/urandom > big.bin
    ```
    On laptop B make `fileB.bin` the same way (3 MB). Any real file (PDF,
    video, zip) up to about 25 MB also works.
@@ -45,7 +57,7 @@ during the practice run; keep screenshots of the outputs for the report.
 
 | Step | Laptop | Do | Expected |
 |---|---|---|---|
-| 1.1 | A, B, C | `python peer.py 5001` | each prints `Reliable UDP Peer started: <ip>:5001` |
+| 1.1 | A, B, C | `p2p_peer 5001` | each prints `Reliable UDP Peer started: <ip>:5001` |
 | 1.2 | all | wait 2-4 s | each prints `Peer <ip>:5001 is now active.` for the other two |
 | 1.3 | A, B, C | `/peers` | each lists the other 2 peers |
 
@@ -53,13 +65,13 @@ during the practice run; keep screenshots of the outputs for the report.
 
 **If peers do not see each other:** check the firewall (step 0.3) and that
 all are on the same network. If broadcast is blocked, start B, C and D with
-`python peer.py 5001 --join <A's ip>:5001` (section 9).
+`p2p_peer 5001 --join <A's ip>:5001` (section 9).
 
 ## 2. Detecting a peer joining
 
 | Step | Laptop | Do | Expected |
 |---|---|---|---|
-| 2.1 | D | `python peer.py 5001` | D prints 3 `is now active` lines |
+| 2.1 | D | `p2p_peer 5001` | D prints 3 `is now active` lines |
 | 2.2 | A, B, C | (watch) | each prints `Peer <D>:5001 is now active.` |
 | 2.3 | all | `/peers` | every laptop lists the 3 others |
 
@@ -80,7 +92,7 @@ all are on the same network. If broadcast is blocked, start B, C and D with
 Restart all 4 peers with simulated loss (20% of received packets are dropped):
 
 ```
-python peer.py 5001 --loss 0.2
+p2p_peer 5001 --loss 0.2
 ```
 
 | Step | Laptop | Do | Expected |
@@ -125,7 +137,7 @@ Linux `sha256sum`, macOS `shasum -a 256`.
 | Step | Laptop | Do | Expected |
 |---|---|---|---|
 | 7.1 | D | `/quit` | A, B, C print `Peer <D>:5001 left the group.` at once |
-| 7.2 | D | start again: `python peer.py 5001` | others print `is now active` again |
+| 7.2 | D | start again: `p2p_peer 5001` | others print `is now active` again |
 | 7.3 | D | **close the terminal window** (do not type /quit) | after about 6 s A, B, C print `Peer <D>:5001 inactive (timeout).` |
 
 Note: Ctrl+C counts as a normal exit (it sends LEAVE). For a crash, close
@@ -147,7 +159,7 @@ All 4 peers running. A shares the 20 MB file so the download takes a few seconds
 | 8.5 | C | (watch) | `Downloaded big.bin in X s, SHA-256 OK.` and `holder switches: N` with N > 0 |
 
 The download is fast on a good network. If it finishes before B is closed,
-repeat with C started as `python peer.py 5001 --loss 0.2`, which slows the
+repeat with C started as `p2p_peer 5001 --loss 0.2`, which slows the
 download down, or close B first and type `/get` straight after.
 
 - [ ] Download finished, file correct, with holder switches > 0.
@@ -156,8 +168,8 @@ download down, or close B first and type `/get` straight after.
 
 | Step | Laptop | Do | Expected |
 |---|---|---|---|
-| 9.1 | A | `python peer.py 5001 --no-broadcast` | - |
-| 9.2 | B, C, D | `python peer.py 5001 --no-broadcast --join <A's ip>:5001` | all 4 see each other (`/peers`) |
+| 9.1 | A | `p2p_peer 5001 --no-broadcast` | - |
+| 9.2 | B, C, D | `p2p_peer 5001 --no-broadcast --join <A's ip>:5001` | all 4 see each other (`/peers`) |
 | 9.3 | A | `/quit` | B, C, D print `left the group` |
 | 9.4 | B | type a chat message | C and D still get it; `/peers` on B, C, D lists each other |
 
@@ -169,7 +181,7 @@ download down, or close B first and type `/get` straight after.
 |---|---|---|---|
 | 10.1 | D | `/quit`, delete D's `storage_5001` folder | - |
 | 10.2 | A or B | share a new file (or use fileA/fileB shared earlier) | A, B, C store the chunks |
-| 10.3 | D | `python peer.py 5001` | `New shared file: ...` for every shared file, without asking |
+| 10.3 | D | `p2p_peer 5001` | `New shared file: ...` for every shared file, without asking |
 | 10.4 | D | (wait 5-10 s) | `I am peer k of 4: fetching my share of ...` then `Took my share of ...: stored N chunks (SHA-256 checked), sent HAVE_CHUNK to 3 peer(s).` |
 | 10.5 | D | `/files` | D is listed as storing chunks |
 | 10.6 | D | `/get fileB.bin` | `Downloaded ... SHA-256 OK.` |
@@ -197,8 +209,8 @@ Reference numbers measured with 4 peers on one computer:
 | 2.5 MB download, a holder crashed | 7.5 s (6 s crash detection), 7-13 chunks switched, file identical |
 | 20 MB share / download, no loss | 7.5 s / 5.6 s |
 | 2.1 MB share / download, 5% loss on every peer | 32 s / 6.7 s |
-| 2.1 MB share / download, 20% loss on every peer | 83 s / 14 s, file identical |
-| 30 chat messages, 20% loss on every peer | all delivered in order, 89 retransmissions, 0 failures |
+| 2.1 MB share / download, 20% loss on every peer | 80 s / 14 s, file identical |
+| 30 chat messages, 20% loss on every peer | all delivered in order, 44 retransmissions, 0 failures |
 
 ## Troubleshooting
 
@@ -208,4 +220,5 @@ Reference numbers measured with 4 peers on one computer:
 | Peer id shows `127.0.0.1` or a wrong IP (e.g. 172.x of VirtualBox/VPN) | Start with `--ip <real Wi-Fi IP>` |
 | `Network error: ... address already in use` | Another peer already runs on port 5001 on this laptop; use 5002 |
 | `Unknown file: ...` | Use the exact name shown by `/files` |
-| Running on one laptop only | `python peer.py 5001 --local`, `python peer.py 5002 --local`, ... in separate windows |
+| `make: g++: not found` / `cl.exe not found` | Install a C++17 compiler (README, Requirements), or run `build.bat` from the VS Native Tools prompt |
+| Running on one laptop only | `p2p_peer 5001 --local`, `p2p_peer 5002 --local`, ... in separate windows |

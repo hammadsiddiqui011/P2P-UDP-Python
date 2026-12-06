@@ -20,17 +20,48 @@ top of it. The full message format is in [PROTOCOL.md](PROTOCOL.md).
 
 ## Requirements
 
-- Python 3.8 or newer. No extra packages.
+- A C++17 compiler. Any of these works:
+  - Linux / macOS / WSL: `g++` 8+ or `clang++` 7+ with `make` (or CMake 3.16+)
+  - Windows: Visual Studio 2019/2022 with the "Desktop development with C++"
+    workload, or MinGW-w64 (g++ 8+ with POSIX threads)
+- No external libraries (JSON, SHA-256 and Base64 are part of the project).
 - All laptops on the **same network** (same Wi-Fi, router or phone hotspot).
 - UDP ports **5001-5010** allowed through the firewall.
+
+## Build
+
+Linux / macOS / WSL / MinGW:
+
+```
+make
+```
+
+With CMake (any platform):
+
+```
+cmake -S . -B build
+cmake --build build --config Release
+```
+
+Windows with Visual Studio: open **x64 Native Tools Command Prompt for VS**
+in the project folder and run:
+
+```
+build.bat
+```
+
+All programs are written to `build/`. `make test` (or `ctest --test-dir build`)
+runs the protocol test.
 
 ## Run
 
 On each laptop (one peer per laptop):
 
 ```
-python peer.py 5001
+./build/p2p_peer 5001
 ```
+
+On Windows: `build\p2p_peer.exe 5001`
 
 The first line shows the peer id, e.g. `Reliable UDP Peer started: 192.168.1.5:5001`.
 
@@ -42,7 +73,7 @@ Options:
 | `--no-broadcast` | Find peers only through `--join` |
 | `--ip 192.168.1.5` | Set my own IP when the laptop has several network cards (VPN, VirtualBox) |
 | `--loss 0.1` | Test mode: drop 10% of received packets to show retransmission |
-| `--local` | Several peers on one computer (127.0.0.1), e.g. `python peer.py 5002 --local` |
+| `--local` | Several peers on one computer (127.0.0.1), e.g. `./build/p2p_peer 5002 --local` |
 
 Commands inside the program:
 
@@ -59,14 +90,35 @@ Each peer keeps its chunks in `storage_<port>/` and writes one line per
 finished download to `results_<port>.csv` (time, size, seconds, Mbit/s,
 sources, holder switches, loss) for the measurements.
 
+## Code structure
+
+The program is split into modules (one class per job), all in namespace `p2p`.
+
+| Module | Class | Job |
+|---|---|---|
+| `src/common/` | `Json` | JSON value, parser and writer (same text as the wire format needs) |
+| | `Sha256`, `Base64` | Chunk and file hashes; binary data inside JSON |
+| | `Console`, `Clock`, `Random`, `Files` | Thread-safe output, timing, random ids, file helpers |
+| `src/net/` | `Address` | `ip:port` peer ids, finding my own IP |
+| | `UdpSocket`, `NetworkSession` | UDP socket for Windows (Winsock) and Linux/macOS (BSD sockets) |
+| `src/protocol/` | `PacketCodec`, `Packet`, `MessageType` | 14-byte header, packing and checking packets |
+| `src/peer/` | `Config` | Command-line options |
+| | `Identity` | My peer id and random session |
+| | `Membership` | Active peers, join order, heartbeat timeout |
+| | `ChatService` | Reliable ordered chat: seq numbers, ACK, retransmission, reorder buffer, duplicates |
+| | `FileInfo` | File description, chunk placement rule, safe names |
+| | `FileSharing` | Sharing, storing, multi-source download, fault tolerance, new-peer share, CSV results |
+| | `PeerNode` | Ties everything together: receive thread, maintenance thread, command loop |
+| `src/main.cpp` | - | Starts a peer, handles Ctrl+C (sends LEAVE) |
+
 ## Files
 
 | File | Content |
 |---|---|
-| `peer.py` | Main program: discovery, membership, heartbeats, reliable ordered chat |
-| `file_sharing.py` | Chunks, placement, storing, multi-source download, fault tolerance, new-peer share |
-| `protocol.py` | 14-byte header, packing and checking packets |
+| `src/` | The peer program (see above) |
 | `PROTOCOL.md` | Protocol specification |
 | `DEMO_TEST_PLAN.md` | Step-by-step test on 4 laptops, one test per requirement |
-| `tests/` | Early experiments with UDP reliability and ordering |
-| other `.py` files | Earlier single-step experiments (chunking, manifest, reassembly) |
+| `tests/protocol_test.cpp` | Checks header bytes, JSON text, SHA-256, Base64 and placement |
+| `tests/` (other) | Early experiments with UDP reliability and ordering (`ordering_demo`, `udp_ordering_test`, `reliable_demo`) |
+| `tools/` | Earlier single-step experiments: `sender`/`receiver`, `file_chunks`, `file_manifest`, `file_reassemble`, `verify_chunks`, `distribute_chunks`, `verify_replicas`, `udp_chunk_transfer` |
+| `Makefile`, `CMakeLists.txt`, `build.bat` | Build files |
