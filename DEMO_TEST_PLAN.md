@@ -12,8 +12,8 @@ during the practice run; keep screenshots of the outputs for the report.
 2. **Get the code and build it** (see README, section Build).
 
    ```
-   git clone https://github.com/hammadsiddiqui011/P2P-UDP-Python.git
-   cd P2P-UDP-Python
+   git clone https://github.com/hammadsiddiqui011/P2P-UDP.git
+   cd P2P-UDP
    make
    ```
    (or `git pull` and `make` if already cloned). On Windows with Visual
